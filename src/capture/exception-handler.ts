@@ -22,6 +22,28 @@ export interface StackFrame {
   isNative: boolean;
 }
 
+/** Makes an Error from anything that code can throw. */
+export function toError(value: unknown): Error {
+  if (value instanceof Error) return value;
+  let text: string;
+  try {
+    text = typeof value === 'object' && value !== null ? JSON.stringify(value) : String(value);
+  } catch {
+    text = String(value);
+  }
+  return new Error(text);
+}
+
+function causesOf(error: Error): Record<string, unknown> {
+  const causes: string[] = [];
+  let current = (error as { cause?: unknown }).cause;
+  while (current !== undefined && current !== null && causes.length < 5) {
+    causes.push(current instanceof Error ? `${current.name}: ${current.message}` : String(current));
+    current = (current as { cause?: unknown }).cause;
+  }
+  return causes.length > 0 ? { causes } : {};
+}
+
 /**
  * Handles exception capture and reporting for Bun runtime.
  * Uses Bun's native APIs since V8 Inspector is not available.
@@ -30,6 +52,23 @@ export class ExceptionHandler {
   private config: AgentConfig;
   private connection: BackendConnection;
   private installed = false;
+
+  private onUncaughtException = (thrown: unknown): void => {
+    // With another listener, the program decides what happens next. Without one, Bun would end it.
+    const last = process.listenerCount('uncaughtException') === 1;
+    this.handleException(toError(thrown), { origin: 'uncaughtException' });
+    if (last) {
+      console.error('Uncaught exception:', thrown);
+      this.connection.flush().finally(() => process.exit(1));
+    }
+  };
+
+  private onUnhandledRejection = (reason: unknown): void => {
+    if (process.listenerCount('unhandledRejection') === 1) {
+      console.error('Unhandled promise rejection:', reason);
+    }
+    this.handleException(toError(reason), { origin: 'unhandledRejection' });
+  };
 
   constructor(config: AgentConfig, connection: BackendConnection) {
     this.config = config;
@@ -44,19 +83,8 @@ export class ExceptionHandler {
       return;
     }
 
-    // Capture uncaught exceptions
-    process.on('uncaughtException', (error: Error) => {
-      this.handleException(error, { origin: 'uncaughtException' });
-      // Re-throw to maintain default behavior
-      console.error('Uncaught exception:', error);
-      setTimeout(() => process.exit(1), 500);
-    });
-
-    // Capture unhandled promise rejections
-    process.on('unhandledRejection', (reason: unknown) => {
-      const error = reason instanceof Error ? reason : new Error(String(reason));
-      this.handleException(error, { origin: 'unhandledRejection' });
-    });
+    process.on('uncaughtException', this.onUncaughtException);
+    process.on('unhandledRejection', this.onUnhandledRejection);
 
     this.installed = true;
 
@@ -73,8 +101,9 @@ export class ExceptionHandler {
       return;
     }
 
-    process.removeAllListeners('uncaughtException');
-    process.removeAllListeners('unhandledRejection');
+    // Only our own listeners. The program keeps its listeners.
+    process.off('uncaughtException', this.onUncaughtException);
+    process.off('unhandledRejection', this.onUnhandledRejection);
 
     this.installed = false;
   }
@@ -83,7 +112,8 @@ export class ExceptionHandler {
    * Manually capture an exception with optional local variables.
    * For Bun, pass variables explicitly since we can't inspect the runtime.
    */
-  capture(error: Error, context?: Record<string, unknown>, localVars?: Record<string, unknown>): void {
+  capture(thrown: unknown, context?: Record<string, unknown>, localVars?: Record<string, unknown>): void {
+    const error = toError(thrown);
     if (!this.config.shouldSample()) {
       return;
     }
@@ -121,6 +151,7 @@ export class ExceptionHandler {
       context: {
         ...this.config.getCustomContext(),
         ...context,
+        ...causesOf(error),
         user: this.config.getUser()
       },
       capturedAt: new Date().toISOString()

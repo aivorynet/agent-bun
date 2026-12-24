@@ -1,4 +1,5 @@
 import { AgentConfig } from "../config";
+import { scrub, scrubText } from "../scrub";
 
 export interface ExceptionPayload {
   id: string;
@@ -20,7 +21,7 @@ export class BackendConnection {
   private ws: WebSocket | null = null;
   private authenticated = false;
   private reconnectAttempts = 0;
-  private readonly maxReconnectAttempts = 10;
+  private stopped = false;
   private messageQueue: string[] = [];
   private reconnectTimer: Timer | null = null;
   private heartbeatTimer: Timer | null = null;
@@ -45,7 +46,6 @@ export class BackendConnection {
         if (this.config.debug) {
           console.log('[AIVory Monitor] WebSocket connected');
         }
-        this.reconnectAttempts = 0;
         this.authenticate();
       };
 
@@ -79,6 +79,7 @@ export class BackendConnection {
    * Disconnects from the backend.
    */
   disconnect(): void {
+    this.stopped = true;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -99,6 +100,20 @@ export class BackendConnection {
   }
 
   /**
+   * Waits until each queued message is sent. Resolves to false when the time is over first.
+   */
+  async flush(timeoutMs = 3000): Promise<boolean> {
+    const end = Date.now() + timeoutMs;
+    while (this.messageQueue.length > 0 || (this.ws?.bufferedAmount ?? 0) > 0) {
+      if (this.stopped || this.authFailed || Date.now() >= end) {
+        return false;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    return true;
+  }
+
+  /**
    * Sends an exception to the backend.
    */
   sendException(capture: ExceptionPayload): void {
@@ -107,11 +122,11 @@ export class BackendConnection {
       payload: {
         id: capture.id,
         exception_type: capture.exceptionType,
-        message: capture.message,
+        message: scrubText(capture.message),
         fingerprint: capture.fingerprint,
         stack_trace: capture.stackTrace,
-        local_variables: capture.localVariables,
-        context: capture.context,
+        local_variables: scrub(capture.localVariables),
+        context: scrub(capture.context),
         captured_at: capture.capturedAt,
         agent_id: this.config.agentId,
         environment: this.config.environment,
@@ -150,7 +165,7 @@ export class BackendConnection {
         hostname: this.config.hostname,
         runtime: 'bun',
         runtime_version: Bun.version,
-        agent_version: '0.1.2',
+        agent_version: '0.2.0',
         environment: this.config.environment
       },
       timestamp: Date.now()
@@ -170,6 +185,7 @@ export class BackendConnection {
       switch (message.type) {
         case 'registered':
           this.authenticated = true;
+          this.reconnectAttempts = 0;
           if (this.config.debug) {
             console.log('[AIVory Monitor] Agent registered');
           }
@@ -245,14 +261,12 @@ export class BackendConnection {
       return;
     }
 
-    if (this.reconnectAttempts >= this.maxReconnectAttempts) {
-      if (this.config.debug) {
-        console.log('[AIVory Monitor] Max reconnect attempts reached');
-      }
+    // No limit: an agent that gives up during an outage stays silent until the next restart.
+    if (this.stopped) {
       return;
     }
 
-    const delay = Math.min(1000 * Math.pow(2, this.reconnectAttempts), 60000);
+    const delay = Math.min(1000 * Math.pow(2, Math.min(this.reconnectAttempts, 6)), 60000);
     this.reconnectAttempts++;
 
     if (this.config.debug) {

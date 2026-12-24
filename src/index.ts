@@ -59,7 +59,7 @@ export function init(options: ConfigOptions = {}): void {
 
   initialized = true;
 
-  console.log(`[AIVory Monitor] Agent v1.0.0 initialized (Bun ${Bun.version})`);
+  console.log(`[AIVory Monitor] Agent v0.2.0 initialized (Bun ${Bun.version})`);
   console.log(`[AIVory Monitor] Environment: ${config.environment}`);
 }
 
@@ -71,7 +71,7 @@ export function init(options: ConfigOptions = {}): void {
  * @param localVars Local variables to capture (pass explicitly since Bun lacks runtime inspection)
  */
 export function captureException(
-  error: Error,
+  error: unknown,
   context?: Record<string, unknown>,
   localVars?: Record<string, unknown>
 ): void {
@@ -81,6 +81,13 @@ export function captureException(
   }
 
   exceptionHandler.capture(error, context, localVars);
+}
+
+/**
+ * Waits until each captured error is sent. Resolves to false when the time is over first.
+ */
+export function flush(timeoutMs = 3000): Promise<boolean> {
+  return connection ? connection.flush(timeoutMs) : Promise.resolve(true);
 }
 
 /**
